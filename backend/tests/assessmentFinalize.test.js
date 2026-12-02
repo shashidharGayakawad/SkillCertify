@@ -455,12 +455,13 @@ test('existing progress is preserved and extended', async () => {
   assert.equal(p.highestClearedLevel, 2);
 });
 
-test('highestClearedLevel only counts an unbroken run of active levels', async () => {
+test('highestClearedLevel only counts an unbroken run 1..N of existing, active levels', async () => {
   const lv = (n) => ({ _id: `L${n}`, levelNumber: n });
   assert.equal(computeHighestCleared([lv(1), lv(2), lv(3)], new Set(['L3'])), 0);
   assert.equal(computeHighestCleared([lv(1), lv(2), lv(3)], new Set(['L1', 'L3'])), 1);
   assert.equal(computeHighestCleared([lv(3), lv(1), lv(2)], new Set(['L1', 'L2', 'L3'])), 3);
-  assert.equal(computeHighestCleared([lv(1), lv(3)], new Set(['L1', 'L3'])), 3); // inactive level 2 is skipped
+  assert.equal(computeHighestCleared([lv(1), lv(3)], new Set(['L1', 'L3'])), 1); // missing level 2 breaks the run
+  assert.equal(computeHighestCleared([lv(1), { ...lv(2), isActive: false }, lv(3)], new Set(['L1', 'L2', 'L3'])), 1); // so does an inactive one
   assert.equal(computeHighestCleared([lv(1), lv(2)], new Set()), 0);
 
   const c = await candidate(A);

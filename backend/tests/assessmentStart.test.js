@@ -185,16 +185,21 @@ test('retaking a cleared level works and leaves progress untouched', async () =>
   assert.equal(p.highestClearedLevel, 1);
 });
 
-test('inactive levels are skipped in the prerequisite chain', async () => {
+test('an inactive level blocks the prerequisite chain (strict sequential progression)', async () => {
   const dom = await Domain.create({ name: 'Skip Domain' });
   const l1 = await Level.create({ domain: dom._id, levelNumber: 1, name: 'S1' });
   await Level.create({ domain: dom._id, levelNumber: 2, name: 'S2', isActive: false });
   const l3 = await Level.create({ domain: dom._id, levelNumber: 3, name: 'S3' });
   await addQuestions(dom, l3, 6, 'skip');
   const c = await candidate(dom);
-  assert.equal((await start(c.cookie, dom, l3)).status, 403); // level 1 not cleared
+  let res = await start(c.cookie, dom, l3);
+  assert.equal(res.status, 403); // level 1 not cleared
+  assert.equal((await res.json()).message, 'You must pass Level 1 before starting this level.');
   await Progress.create({ user: c.id, domain: dom._id, completedLevels: [l1._id] });
-  assert.equal((await start(c.cookie, dom, l3)).status, 201);
+  res = await start(c.cookie, dom, l3);
+  assert.equal(res.status, 403); // inactive level 2 can't be skipped
+  assert.equal((await res.json()).message, 'Level 2 is currently unavailable. Higher levels unlock after it returns and you pass it.');
+  assert.equal(await Attempt.countDocuments({ user: c.id }), 0);
 });
 
 // ---------- question bank readiness ----------

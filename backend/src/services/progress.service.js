@@ -4,24 +4,16 @@ const AssessmentAttempt = require('../models/AssessmentAttempt');
 const Level = require('../models/Level');
 const AppError = require('../utils/AppError');
 const { assertObjectId } = require('../utils/catalogValidators');
+const { evaluateProgression } = require('./progression');
 
 const byLevelNumber = (a, b) => a.levelNumber - b.levelNumber;
 
-// Highest level number in the unbroken run 1..N of ACTIVE levels that are all completed.
-// Passing level 3 without level 1 therefore still yields 0.
-function computeHighestCleared(activeLevels, completedIds) {
-  let highest = 0;
-  for (const level of [...activeLevels].sort(byLevelNumber)) {
-    if (!completedIds.has(String(level._id))) break;
-    highest = level.levelNumber;
-  }
-  return highest;
-}
-
-// THE sequential-progression rule (used by assessment start and the progress APIs):
-// a level is blocked by the lowest active level below it that isn't completed. Returns that level, or undefined.
-function firstBlockingLevel(activeLevels, level, completedIds) {
-  return [...activeLevels].sort(byLevelNumber).find((l) => l.levelNumber < level.levelNumber && !completedIds.has(String(l._id)));
+// Highest level number N such that levels 1..N all exist, are active and are completed (strict sequential rule,
+// see progression.js). Passing level 3 without level 1, or with level 2 missing/inactive, never counts level 3.
+// Levels without an isActive field are treated as active (callers that pass only active levels).
+function computeHighestCleared(levels, completedIds) {
+  const normalized = levels.map((l) => ({ _id: l._id, levelNumber: l.levelNumber, isActive: l.isActive !== false }));
+  return evaluateProgression(normalized, completedIds).highestConsecutiveClearedLevelNumber;
 }
 
 // Recompute highestClearedLevel from completedLevels (the source of truth). Self-verifying: after writing, re-read
@@ -30,7 +22,7 @@ async function refreshHighestClearedLevel(userId, domainId) {
   for (let i = 0; i < 5; i++) {
     const progress = await CandidateDomainProgress.findOne({ user: userId, domain: domainId });
     if (!progress) return;
-    const levels = await Level.find({ domain: domainId, isActive: true }).select('levelNumber');
+    const levels = await Level.find({ domain: domainId }).select('levelNumber isActive'); // inactive levels break the chain
     const seen = new Set(progress.completedLevels.map(String));
     const highest = computeHighestCleared(levels, seen);
     await CandidateDomainProgress.updateOne({ _id: progress._id }, { $set: { highestClearedLevel: highest } });
@@ -65,28 +57,43 @@ async function reconcileProgress(userId, domainId) {
 }
 
 // ---- candidate-facing progress views (explicit whitelists; no questions, answer keys or config) ----
-function buildDomainProgress(domain, activeLevels, completedIds) {
+// allLevels: every level of the domain, inactive ones included (they block progression but are never listed).
+function buildDomainProgress(domain, allLevels, completedIds) {
   const domainActive = Boolean(domain.isActive);
-  const levels = domainActive ? [...activeLevels].sort(byLevelNumber) : []; // inactive domains expose no assessable levels
+  const progression = evaluateProgression(allLevels, completedIds); // derived from completedLevels, not the stored number
+  const statusById = new Map(progression.levels.map((s) => [s.levelId, s.status]));
+  // Inactive domains expose no assessable levels and no next step.
+  const levels = domainActive ? allLevels.filter((l) => l.isActive).sort(byLevelNumber) : [];
   const statuses = levels.map((level) => {
-    const completed = completedIds.has(String(level._id));
-    const available = !firstBlockingLevel(levels, level, completedIds); // completed levels stay available for retakes
+    const status = statusById.get(String(level._id)); // 'completed' | 'available' | 'locked'
     return {
       levelId: String(level._id),
       levelNumber: level.levelNumber,
       levelName: level.name,
-      completed,
-      available,
-      status: completed ? 'completed' : available ? 'available' : 'locked',
+      completed: completedIds.has(String(level._id)), // historical pass; above a break it stays visible but locked
+      available: status !== 'locked', // chain levels (retakes) and the next level
+      status,
     };
   });
+  const next = domainActive ? progression.nextLevel : null;
+  const nextLevel = next && {
+    levelNumber: next.levelNumber,
+    status: next.status,
+    levelId: next.levelId, // null for coming-soon/unavailable: inactive or missing levels are never described
+    levelName: next.levelId ? levels.find((l) => String(l._id) === next.levelId).name : null,
+  };
+  const highest = domainActive ? progression.highestConsecutiveClearedLevelNumber : 0;
   return {
     domainId: String(domain._id),
     domainName: domain.name,
     domainSlug: domain.slug,
     enrolled: true,
     active: domainActive,
-    highestClearedLevel: computeHighestCleared(levels, completedIds), // derived from completedLevels, not the stored number
+    highestClearedLevel: highest, // kept for compatibility; same value as highestConsecutiveClearedLevelNumber
+    highestConsecutiveClearedLevelNumber: highest, // controls progression
+    highestPassedLevelNumber: progression.highestPassedLevelNumber, // informational only; never grants access
+    nextLevel,
+    trackComplete: domainActive && progression.trackComplete,
     completedLevels: statuses.filter((s) => s.completed).map((s) => s.levelId),
     levels: statuses,
   };
@@ -98,7 +105,7 @@ async function loadProgressViews(userId, enrollments) {
   const domainIds = live.map((e) => e.domain._id);
   const [progressDocs, levels] = await Promise.all([
     CandidateDomainProgress.find({ user: userId, domain: { $in: domainIds } }).select('domain completedLevels'),
-    Level.find({ domain: { $in: domainIds }, isActive: true }).select('levelNumber name domain'),
+    Level.find({ domain: { $in: domainIds } }).select('levelNumber name domain isActive'),
   ]);
   return live.map((e) => {
     const doc = progressDocs.find((p) => String(p.domain) === String(e.domain._id));
@@ -122,7 +129,6 @@ async function getDomainProgress(userId, domainId) {
 
 module.exports = {
   computeHighestCleared,
-  firstBlockingLevel,
   refreshHighestClearedLevel,
   recordPassedLevels,
   reconcileProgress,

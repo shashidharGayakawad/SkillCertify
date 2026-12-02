@@ -133,7 +133,12 @@ test('progress overview: enrolled domains, level 1 available, others locked, exp
   assert.equal(res.status, 200);
   assert.deepEqual(json.data.progress.map((p) => p.domainName), ['HDomain A', 'HDomain B']);
   const a = json.data.progress[0];
-  assert.deepEqual(Object.keys(a).sort(), ['active', 'completedLevels', 'domainId', 'domainName', 'domainSlug', 'enrolled', 'highestClearedLevel', 'levels']);
+  assert.deepEqual(Object.keys(a).sort(), [
+    'active', 'completedLevels', 'domainId', 'domainName', 'domainSlug', 'enrolled', 'highestClearedLevel',
+    'highestConsecutiveClearedLevelNumber', 'highestPassedLevelNumber', 'levels', 'nextLevel', 'trackComplete',
+  ]);
+  assert.deepEqual([a.highestConsecutiveClearedLevelNumber, a.highestPassedLevelNumber, a.trackComplete], [0, 0, false]);
+  assert.deepEqual(a.nextLevel, { levelNumber: 1, status: 'available', levelId: String(L[1]._id), levelName: L[1].name });
   assert.deepEqual(Object.keys(a.levels[0]).sort(), ['available', 'completed', 'levelId', 'levelName', 'levelNumber', 'status']);
   assert.deepEqual([a.enrolled, a.active, a.highestClearedLevel, a.completedLevels], [true, true, 0, []]);
   assert.deepEqual(levelsOf(a), { 1: 'available', 2: 'locked', 3: 'locked' });
@@ -197,7 +202,7 @@ test('progress does not trust highestClearedLevel; completedLevels decides', asy
   assert.deepEqual(levelsOf(p), { 1: 'available', 2: 'locked', 3: 'locked' });
 });
 
-test('progress: inactive levels are skipped; inactive domains show no levels but keep their records', async () => {
+test('progress: an inactive level blocks higher levels; inactive domains show no levels but keep their records', async () => {
   const dom = await Domain.create({ name: 'HDomain C' });
   const l1 = await Level.create({ domain: dom._id, levelNumber: 1, name: 'C1' });
   const l2 = await Level.create({ domain: dom._id, levelNumber: 2, name: 'C2', isActive: false });
@@ -207,8 +212,12 @@ test('progress: inactive levels are skipped; inactive domains show no levels but
 
   let p = (await (await get(c, `/api/progress/${dom._id}`)).json()).data.progress;
   assert.deepEqual(p.levels.map((l) => l.levelNumber), [1, 3]); // inactive level 2 is not listed
-  assert.deepEqual(levelsOf(p), { 1: 'completed', 3: 'available' }); // and does not block level 3
+  assert.deepEqual(levelsOf(p), { 1: 'completed', 3: 'locked' }); // but it blocks level 3 (no skipping)
+  assert.deepEqual(p.nextLevel, { levelNumber: 2, status: 'unavailable', levelId: null, levelName: null });
   assert.equal(p.highestClearedLevel, 1);
+  assert.equal(p.highestConsecutiveClearedLevelNumber, 1);
+  assert.equal(p.highestPassedLevelNumber, 2); // the historical pass of inactive level 2 is reported, informational only
+  assert.equal(p.trackComplete, false);
   assert.ok(!p.completedLevels.includes(String(l2._id)));
   assert.ok(l3);
 

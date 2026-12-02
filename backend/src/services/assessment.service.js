@@ -9,7 +9,8 @@ const { assertObjectId } = require('../utils/catalogValidators');
 const { shuffle } = require('../utils/random');
 const { assessmentConfig, snapshotOf } = require('../config/assessment');
 const { scoreAttempt } = require('./scoring.service');
-const { recordPassedLevels, reconcileProgress, firstBlockingLevel } = require('./progress.service');
+const { recordPassedLevels, reconcileProgress } = require('./progress.service');
+const { evaluateProgression, startBlocker } = require('./progression');
 const { issueCertificateSafely } = require('./certificate.service');
 
 // ---- configuration (single source: src/config/assessment.js) ----
@@ -36,16 +37,22 @@ function validateStartBody(body) {
 }
 
 // ---- eligibility ----
-// Order is by levelNumber among ACTIVE levels. A level is startable when every active level below it is cleared.
-// Only completedLevels is trusted (not highestClearedLevel). Already-cleared levels remain startable (retakes).
+// Strict sequential progression (shared rule in progression.js, also used by the progress APIs): levels 1, 2, 3, ...
+// must each exist, be active and be cleared. Startable: a level inside that cleared chain (retake) or exactly the next
+// one. A missing or inactive level blocks everything above it. Only completedLevels is trusted (not highestClearedLevel).
+const BLOCKED_MESSAGES = {
+  available: (n) => `You must pass Level ${n} before starting this level.`,
+  'coming-soon': (n) => `Level ${n} is coming soon. Higher levels unlock after you pass it.`,
+  unavailable: (n) => `Level ${n} is currently unavailable. Higher levels unlock after it returns and you pass it.`,
+};
+
 async function assertEligible(userId, domain, level) {
-  const [activeLevels, progress] = await Promise.all([
-    Level.find({ domain: domain._id, isActive: true }).sort({ levelNumber: 1 }).select('levelNumber'),
+  const [allLevels, progress] = await Promise.all([
+    Level.find({ domain: domain._id }).select('levelNumber isActive'), // inactive levels included: they block the chain
     CandidateDomainProgress.findOne({ user: userId, domain: domain._id }).select('completedLevels'),
   ]);
-  const cleared = new Set((progress?.completedLevels || []).map(String));
-  const blocking = firstBlockingLevel(activeLevels, level, cleared); // shared rule, also used by the progress APIs
-  if (blocking) throw new AppError(`You must pass Level ${blocking.levelNumber} before starting this level.`, 403);
+  const blocker = startBlocker(evaluateProgression(allLevels, progress?.completedLevels || []), level);
+  if (blocker) throw new AppError(BLOCKED_MESSAGES[blocker.status](blocker.levelNumber), 403);
 }
 
 // ---- question snapshots ----
