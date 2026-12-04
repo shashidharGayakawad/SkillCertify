@@ -5,6 +5,7 @@ const Level = require('../models/Level');
 const AppError = require('../utils/AppError');
 const { assertObjectId } = require('../utils/catalogValidators');
 const { evaluateProgression } = require('./progression');
+const mongoose = require('mongoose');
 
 const byLevelNumber = (a, b) => a.levelNumber - b.levelNumber;
 
@@ -58,7 +59,8 @@ async function reconcileProgress(userId, domainId) {
 
 // ---- candidate-facing progress views (explicit whitelists; no questions, answer keys or config) ----
 // allLevels: every level of the domain, inactive ones included (they block progression but are never listed).
-function buildDomainProgress(domain, allLevels, completedIds) {
+// retakeAt: Map(levelId -> ISO time until which a new attempt is blocked by the retake cooldown).
+function buildDomainProgress(domain, allLevels, completedIds, retakeAt = new Map()) {
   const domainActive = Boolean(domain.isActive);
   const progression = evaluateProgression(allLevels, completedIds); // derived from completedLevels, not the stored number
   const statusById = new Map(progression.levels.map((s) => [s.levelId, s.status]));
@@ -73,6 +75,7 @@ function buildDomainProgress(domain, allLevels, completedIds) {
       completed: completedIds.has(String(level._id)), // historical pass; above a break it stays visible but locked
       available: status !== 'locked', // chain levels (retakes) and the next level
       status,
+      retakeAvailableAt: retakeAt.get(String(level._id)) ?? null, // set while the retake cooldown is running
     };
   });
   const next = domainActive ? progression.nextLevel : null;
@@ -99,18 +102,43 @@ function buildDomainProgress(domain, allLevels, completedIds) {
   };
 }
 
+// Levels still inside the retake cooldown (same rule as assessment start: from the latest finalized attempt's
+// submittedAt). A level with an attempt in progress is never blocked (it is resumed), so it gets no time.
+async function retakeCooldowns(userId, domainIds) {
+  // Lazy require: assessment.service requires this module, and it owns the (test-overridable) assessment config.
+  const cfg = require('./assessment.service').getAssessmentConfig();
+  const out = new Map();
+  if (!cfg.cooldownMinutes || !domainIds.length) return out;
+  const user = new mongoose.Types.ObjectId(String(userId));
+  const [latest, open] = await Promise.all([
+    AssessmentAttempt.aggregate([
+      { $match: { user, domain: { $in: domainIds }, status: { $in: ['submitted', 'expired'] } } },
+      { $group: { _id: '$level', last: { $max: '$submittedAt' } } },
+    ]),
+    AssessmentAttempt.find({ user, domain: { $in: domainIds }, status: 'in-progress' }).distinct('level'),
+  ]);
+  const inProgress = new Set(open.map(String));
+  const now = Date.now();
+  for (const { _id, last } of latest) {
+    const until = last ? new Date(last).getTime() + cfg.cooldownMinutes * 60 * 1000 : 0;
+    if (until > now && !inProgress.has(String(_id))) out.set(String(_id), new Date(until).toISOString());
+  }
+  return out;
+}
+
 async function loadProgressViews(userId, enrollments) {
   const live = enrollments.filter((e) => e.domain); // skip enrollments whose domain no longer exists
   for (const e of live) await reconcileProgress(userId, e.domain._id);
   const domainIds = live.map((e) => e.domain._id);
-  const [progressDocs, levels] = await Promise.all([
+  const [progressDocs, levels, retakeAt] = await Promise.all([
     CandidateDomainProgress.find({ user: userId, domain: { $in: domainIds } }).select('domain completedLevels'),
     Level.find({ domain: { $in: domainIds } }).select('levelNumber name domain isActive'),
+    retakeCooldowns(userId, domainIds),
   ]);
   return live.map((e) => {
     const doc = progressDocs.find((p) => String(p.domain) === String(e.domain._id));
     const completed = new Set((doc?.completedLevels || []).map(String));
-    return buildDomainProgress(e.domain, levels.filter((l) => String(l.domain) === String(e.domain._id)), completed);
+    return buildDomainProgress(e.domain, levels.filter((l) => String(l.domain) === String(e.domain._id)), completed, retakeAt);
   });
 }
 

@@ -7,11 +7,13 @@ const AssessmentAttempt = require('../models/AssessmentAttempt');
 const AppError = require('../utils/AppError');
 const { assertObjectId } = require('../utils/catalogValidators');
 const { shuffle } = require('../utils/random');
+const { isBankReady, pickQuestions } = require('./questionSelection');
 const { assessmentConfig, snapshotOf } = require('../config/assessment');
 const { scoreAttempt } = require('./scoring.service');
 const { recordPassedLevels, reconcileProgress } = require('./progress.service');
 const { evaluateProgression, startBlocker } = require('./progression');
 const { issueCertificateSafely } = require('./certificate.service');
+const domainScores = require('./domainScore.service'); // called through the module object (testable, mockable)
 
 // ---- configuration (single source: src/config/assessment.js) ----
 let configOverride = null;
@@ -24,8 +26,20 @@ function setConfigOverrideForTests(partial) {
   configOverride = partial ? Object.freeze({ ...assessmentConfig, ...partial }) : null;
 }
 
+// TEST-ONLY: deterministic interleaving for the start-race tests. fn(point, context) is awaited at
+// 'decided' (after reading the latest attempt) and 'before-insert' (questions chosen, about to insert).
+let startHook = null;
+function setStartHookForTests(fn) {
+  if (process.env.NODE_ENV !== 'test') throw new Error('setStartHookForTests is only available in tests');
+  startHook = fn || null;
+}
+const runStartHook = async (point, context) => {
+  if (startHook) await startHook(point, context);
+};
+
 const NOT_READY_MESSAGE = 'This level is not ready for assessment yet. Please check back later.';
 const MAX_CREATE_RETRIES = 5;
+const FINALIZED = ['submitted', 'expired'];
 
 // ---- validation ----
 function validateStartBody(body) {
@@ -68,25 +82,53 @@ function buildQuestionSnapshot(question, cfg = getConfig()) {
   };
 }
 
-async function selectQuestions(domain, level, cfg) {
+// Stratified by difficulty and unseen-first for this candidate (rules in questionSelection.js). A level whose bank is
+// too small, overall or for any difficulty, is "not ready" (409): an assessment is never silently shortened or
+// rebalanced. Only question ids/times of the candidate's earlier attempts are read (never their answers or keys).
+async function selectQuestions(userId, domain, level, cfg) {
   const pool = await Question.find({ domain: domain._id, level: level._id, isActive: true, options: { $size: 4 } })
     .select('+correctAnswer')
     .sort({ createdAt: 1, _id: 1 })
     .lean();
-  if (pool.length < cfg.questionCount) throw new AppError(NOT_READY_MESSAGE, 409); // never silently shorten an assessment
-  const chosen = cfg.randomizeQuestions ? shuffle(pool).slice(0, cfg.questionCount) : pool.slice(0, cfg.questionCount);
-  return chosen.map((q) => buildQuestionSnapshot(q, cfg));
+  if (!isBankReady(pool, cfg)) throw new AppError(NOT_READY_MESSAGE, 409);
+  const earlier = await AssessmentAttempt.find({ user: userId, domain: domain._id, level: level._id }).select('startedAt questions.questionId').lean();
+  const lastSeen = new Map();
+  for (const a of earlier) {
+    const t = new Date(a.startedAt).getTime();
+    for (const q of a.questions || []) {
+      const id = String(q.questionId);
+      if (!lastSeen.has(id) || lastSeen.get(id) < t) lastSeen.set(id, t);
+    }
+  }
+  return pickQuestions(pool, cfg, lastSeen).map((q) => buildQuestionSnapshot(q, cfg));
 }
+
+// Throws 429 if the candidate's latest finalized attempt at this level is still inside the retake cooldown.
+function assertCooldownOver(latest, cfg, now = new Date()) {
+  if (!cfg.cooldownMinutes) return;
+  const anchor = latest.submittedAt || latest.expiresAt; // finalized attempts always have submittedAt (expired: = expiresAt)
+  const availableAt = new Date(new Date(anchor).getTime() + cfg.cooldownMinutes * 60 * 1000);
+  if (availableAt > now) {
+    throw new AppError(`You can retake this level after ${availableAt.toISOString()}.`, 429, { retakeAvailableAt: availableAt.toISOString() });
+  }
+}
+
+// The two unique indexes that guard attempt creation. Any other duplicate-key error is NOT a race and is rethrown.
+const isAttemptSlotCollision = (err) =>
+  err?.code === 11000 && (err.keyPattern?.attemptNumber !== undefined || /one_active_attempt_per_level/.test(String(err.message)));
 
 // ---- attempt lifecycle ----
 const findInProgress = (userId, domainId, levelId) =>
   AssessmentAttempt.findOne({ user: userId, domain: domainId, level: levelId, status: 'in-progress' });
 
-// After an attempt is finalized as passed: record progress, then issue its certificate. Progress errors still
+// After an attempt is finalized as passed: record progress, issue its certificate, refresh its domain score. Progress errors still
 // propagate (unchanged behaviour); a certificate failure is logged and recovered later, never undoing the attempt.
 async function onPassed(attempt) {
   await recordPassedLevels(attempt.user, attempt.domain, [attempt.level]);
   await issueCertificateSafely(attempt);
+  // Derived ranking data, refreshed last and best-effort: never throws, so it cannot affect the finalized attempt,
+  // its progress or its certificate. Missed refreshes are recovered by `npm run rebuild-domain-scores`.
+  await domainScores.updateDomainScoreSafely(attempt.user, attempt.domain, { attemptId: attempt._id });
 }
 
 const MAX_FINALIZE_RETRIES = 10;
@@ -176,24 +218,34 @@ async function startAssessment(userId, body) {
   await reconcileProgress(userId, domain._id); // heal any pass that was finalized but not recorded
   await assertEligible(userId, domain, level);
 
-  // Resume an existing valid attempt (same record, same timer, same questions).
-  const existing = await findInProgress(userId, domain._id, level._id);
-  if (existing) {
-    const current = await finalizeAttempt(existing._id, 'expire');
-    if (current.status === 'in-progress') return { attempt: current, resumed: true };
-  }
-
-  const questions = await selectQuestions(domain, level, cfg);
-
+  // Decide-then-insert, guarded by the unique {user, domain, level, attemptNumber} index (no transactions needed):
+  //  1. read the in-progress attempt (if any) and the LATEST attempt for this candidate and level;
+  //  2. in progress -> resume it (or, if overdue, finalize it and decide again);
+  //     finalized   -> enforce the retake cooldown from its submittedAt;
+  //  3. insert attemptNumber = latest + 1. That insert can only succeed if NO attempt was created after step 1,
+  //     so a stale decision can never create an attempt; a collision restarts the whole decision (never just a
+  //     recomputed number), which then sees the newer attempt: resume it, or 429 if it was already finalized.
+  const scope = { user: userId, domain: domain._id, level: level._id };
   for (let tries = 0; tries < MAX_CREATE_RETRIES; tries++) {
-    const last = await AssessmentAttempt.findOne({ user: userId, domain: domain._id, level: level._id }).sort({ attemptNumber: -1 }).select('attemptNumber');
+    const active = await findInProgress(userId, domain._id, level._id);
+    const latest = await AssessmentAttempt.findOne(scope).sort({ attemptNumber: -1 }).select('attemptNumber status submittedAt expiresAt').lean();
+    await runStartHook('decided', { active, latest });
+
+    const open = active || (latest?.status === 'in-progress' ? latest : null);
+    if (open) {
+      const current = await finalizeAttempt(open._id, 'expire'); // finalizes only if the deadline has passed
+      if (current.status === 'in-progress') return { attempt: current, resumed: true }; // genuinely still in progress
+      continue; // it was finalized meanwhile (submitted elsewhere or expired): decide again from the beginning
+    }
+    if (latest && FINALIZED.includes(latest.status)) assertCooldownOver(latest, cfg);
+
+    const questions = await selectQuestions(userId, domain, level, cfg);
+    await runStartHook('before-insert', { latest });
     const startedAt = new Date();
     try {
       const attempt = await AssessmentAttempt.create({
-        user: userId,
-        domain: domain._id,
-        level: level._id,
-        attemptNumber: (last?.attemptNumber || 0) + 1,
+        ...scope,
+        attemptNumber: (latest?.attemptNumber || 0) + 1,
         status: 'in-progress',
         startedAt,
         expiresAt: new Date(startedAt.getTime() + cfg.durationMinutes * 60 * 1000),
@@ -203,14 +255,8 @@ async function startAssessment(userId, body) {
       });
       return { attempt, resumed: false };
     } catch (err) {
-      if (err.code !== 11000) throw err;
-      // Lost a race: a concurrent request created the active attempt (or took this number). Prefer returning the active one.
-      const active = await findInProgress(userId, domain._id, level._id);
-      if (active) {
-        const current = await finalizeAttempt(active._id, 'expire');
-        if (current.status === 'in-progress') return { attempt: current, resumed: true };
-      }
-      // otherwise the attempt number was taken: loop and recompute
+      if (!isAttemptSlotCollision(err)) throw err;
+      // Another attempt was created after our read: our decision is stale. Start over (status, cooldown, number).
     }
   }
   throw new AppError('Could not start the assessment. Please try again.', 409);
@@ -331,8 +377,13 @@ async function finalizeOverdueAttempts(userId) {
   for (const { _id } of overdue) await finalizeAttempt(_id, 'expire');
 }
 
+// Effective assessment settings (production config, or the test override). Used by the progress views.
+const getAssessmentConfig = () => getConfig();
+
 module.exports = {
   startAssessment,
+  getAssessmentConfig,
+  setStartHookForTests,
   getAssessment,
   saveAnswers,
   submitAssessment,

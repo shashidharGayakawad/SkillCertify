@@ -21,6 +21,7 @@ function errorHandler(err, req, res, next) {
   res.status(status).json({
     success: false,
     message,
+    ...(err.isOperational && err.data !== undefined && status < 500 && { data: err.data }), // only explicit AppError details
     ...(env.nodeEnv !== 'production' && status >= 500 && { stack: err.stack }),
   });
 }

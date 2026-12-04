@@ -319,9 +319,51 @@ async function refreshCandidateScores(userId, options = {}) {
   return out;
 }
 
+// ---------------- Stage 8C: assessment lifecycle hook and dry-run preview ----------------
+
+// Best-effort refresh after a passing assessment is finalized (called from onPassed). Ranking is derived data: this
+// never throws, so it can never fail or roll back a finalized assessment, its progress or its certificate. Failures
+// are logged with enough context to investigate; full rebuilds and the candidate's own reads recover them later.
+async function updateDomainScoreSafely(userId, domainId, context = {}) {
+  try {
+    return await refreshDomainScore(userId, domainId, { reason: 'attempt-passed' });
+  } catch (err) {
+    console.error(JSON.stringify({
+      event: 'domain-score-refresh-failed',
+      userId: String(userId),
+      domainId: String(domainId),
+      attemptId: context.attemptId ? String(context.attemptId) : null,
+      error: `${err.name}: ${err.message}`,
+    }));
+    return { state: 'failed', result: null, record: null };
+  }
+}
+
+// Read-only: what refreshDomainScore would do now, using the same decision rules. Never writes (used by dry runs).
+// States: current | not-applicable | needs-investigation (same problem already recorded) | would-create |
+// would-update | would-flag (an integrity write would happen).
+async function previewDomainScore(userId, domainId) {
+  const user = toObjectId(userId, 'user id');
+  const domain = toObjectId(domainId, 'domain id');
+  const base = await CandidateDomainScore.findOne({ user, domain }).lean();
+  const inputs = (await loadCollections(user, [domain])).get(String(domain));
+  const result = computeDomainScore(inputs, rankingConfig);
+  let state;
+  if (result.ok) {
+    if (!base && !hasFinalizedPass(inputs.attempts)) state = 'not-applicable';
+    else if (isUnchanged(base, result)) state = 'current';
+    else state = base ? 'would-update' : 'would-create';
+  } else {
+    state = isSameProblem(base, result) ? 'needs-investigation' : 'would-flag';
+  }
+  return { state, result, record: base };
+}
+
 module.exports = {
   refreshDomainScore,
   refreshCandidateScores,
+  updateDomainScoreSafely,
+  previewDomainScore,
   loadDomainInputs,
   toScoreFields,
   changeReason,

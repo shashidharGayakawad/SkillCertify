@@ -9,5 +9,6 @@ router.use('/candidate/domains', require('./enrollment.routes'));
 router.use('/assessments', require('./assessment.routes'));
 router.use('/progress', require('./progress.routes'));
 router.use('/certificates', require('./certificate.routes'));
+router.use('/rankings', require('./rankings.routes'));
 
 module.exports = router;

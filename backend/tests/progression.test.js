@@ -157,7 +157,7 @@ before(async () => {
   base = `http://localhost:${server.address().port}`;
 });
 
-beforeEach(() => setConfigOverrideForTests({ questionCount: QCOUNT }));
+beforeEach(() => setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT }));
 
 after(async () => {
   setConfigOverrideForTests(null);

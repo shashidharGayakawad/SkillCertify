@@ -99,7 +99,7 @@ before(async () => {
   await addQuestions(B, BL1, 6);
 });
 
-beforeEach(() => setConfigOverrideForTests({ questionCount: QCOUNT }));
+beforeEach(() => setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT }));
 
 after(async () => {
   setConfigOverrideForTests(null);
@@ -304,22 +304,22 @@ test('submit: auth, ownership, ids and unexpected fields', async () => {
 test('scoring uses the attempt config snapshot, not the current config', async () => {
   const strict = await candidate(A);
   const idStrict = await begin(strict, A, L[1]); // snapshot: pass 70
-  setConfigOverrideForTests({ questionCount: QCOUNT, passPercentage: 10 });
+  setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT, passPercentage: 10 });
   await answerN(strict, idStrict, 2); // 50%
   const r1 = (await (await submit(strict, idStrict)).json()).data.result;
   assert.deepEqual([r1.percentage, r1.passed, r1.passPercentage], [50, false, 70]);
 
-  setConfigOverrideForTests({ questionCount: QCOUNT, passPercentage: 10 });
+  setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT, passPercentage: 10 });
   const lenient = await candidate(A);
   const idLenient = await begin(lenient, A, L[1]); // snapshot: pass 10
-  setConfigOverrideForTests({ questionCount: QCOUNT, passPercentage: 90, durationMinutes: 1 });
+  setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT, passPercentage: 90, durationMinutes: 1 });
   await answerN(lenient, idLenient, 2);
   const r2 = (await (await submit(lenient, idLenient)).json()).data.result;
   assert.deepEqual([r2.percentage, r2.passed, r2.passPercentage], [50, true, 10]);
 });
 
 test('percentage rounding end to end (2/3 with a 66.67 pass mark)', async () => {
-  setConfigOverrideForTests({ questionCount: 3, passPercentage: 66.67 });
+  setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: 3, passPercentage: 66.67 });
   const c = await candidate(A);
   const id = await begin(c, A, L[1]);
   await answerN(c, id, 2);

@@ -77,7 +77,7 @@ before(async () => {
   await addQuestions(B, BL2, 6);
 });
 
-beforeEach(() => setConfigOverrideForTests({ questionCount: QCOUNT }));
+beforeEach(() => setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT }));
 
 after(async () => {
   setConfigOverrideForTests(null);
@@ -273,7 +273,7 @@ test('stored snapshots map the correct answer after randomization', async () => 
 });
 
 test('randomization settings are respected when disabled', async () => {
-  setConfigOverrideForTests({ questionCount: QCOUNT, randomizeQuestions: false, randomizeOptions: false });
+  setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT, randomizeQuestions: false, randomizeOptions: false });
   const c = await candidate(A);
   const json = await (await start(c.cookie, A, L[1])).json();
   const expected = await Question.find({ level: L[1]._id }).sort({ createdAt: 1, _id: 1 }).limit(QCOUNT).select('+correctAnswer');

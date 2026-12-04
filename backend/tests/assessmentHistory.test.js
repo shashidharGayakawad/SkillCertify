@@ -108,7 +108,7 @@ before(async () => {
   await addQuestions(B, BL1, 6);
 });
 
-beforeEach(() => setConfigOverrideForTests({ questionCount: QCOUNT }));
+beforeEach(() => setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT }));
 
 after(async () => {
   setConfigOverrideForTests(null);
@@ -139,7 +139,7 @@ test('progress overview: enrolled domains, level 1 available, others locked, exp
   ]);
   assert.deepEqual([a.highestConsecutiveClearedLevelNumber, a.highestPassedLevelNumber, a.trackComplete], [0, 0, false]);
   assert.deepEqual(a.nextLevel, { levelNumber: 1, status: 'available', levelId: String(L[1]._id), levelName: L[1].name });
-  assert.deepEqual(Object.keys(a.levels[0]).sort(), ['available', 'completed', 'levelId', 'levelName', 'levelNumber', 'status']);
+  assert.deepEqual(Object.keys(a.levels[0]).sort(), ['available', 'completed', 'levelId', 'levelName', 'levelNumber', 'retakeAvailableAt', 'status']);
   assert.deepEqual([a.enrolled, a.active, a.highestClearedLevel, a.completedLevels], [true, true, 0, []]);
   assert.deepEqual(levelsOf(a), { 1: 'available', 2: 'locked', 3: 'locked' });
   assert.deepEqual(a.levels.map((l) => [l.completed, l.available]), [[false, true], [false, false], [false, false]]);
@@ -333,11 +333,13 @@ test('result detail: per-question outcomes without any answer-key data', async (
   assert.deepEqual([r.domainName, r.levelNumber, r.levelName], ['HDomain A', 1, 'A-Level 1']);
 
   const q = Object.fromEntries(r.questions.map((x) => [x.questionId, x]));
-  assert.deepEqual([q[key[0].questionId].answered, q[key[0].questionId].isCorrect, q[key[0].questionId].selectedOptionIndex], [true, true, key[0].correct]);
-  assert.deepEqual([q[key[1].questionId].answered, q[key[1].questionId].isCorrect, q[key[1].questionId].selectedOptionIndex], [true, false, key[1].wrong]);
-  assert.deepEqual([q[key[2].questionId].answered, q[key[2].questionId].isCorrect, q[key[2].questionId].selectedOptionIndex], [false, false, null]);
-  assert.deepEqual([q[key[3].questionId].answered, q[key[3].questionId].isCorrect, q[key[3].questionId].selectedOptionIndex], [false, false, null]);
-  assert.ok(r.questions.every((x) => Object.keys(x).sort().join() === 'answered,isCorrect,options,questionId,questionText,selectedOptionIndex' && x.options.length === 4));
+  // Stage 8H: the candidate's own selection is shown, but never whether it was correct.
+  assert.deepEqual([q[key[0].questionId].answered, q[key[0].questionId].selectedOptionIndex], [true, key[0].correct]);
+  assert.deepEqual([q[key[1].questionId].answered, q[key[1].questionId].selectedOptionIndex], [true, key[1].wrong]);
+  assert.deepEqual([q[key[2].questionId].answered, q[key[2].questionId].selectedOptionIndex], [false, null]);
+  assert.deepEqual([q[key[3].questionId].answered, q[key[3].questionId].selectedOptionIndex], [false, null]);
+  assert.ok(r.questions.every((x) => Object.keys(x).sort().join() === 'answered,options,questionId,questionText,selectedOptionIndex' && x.options.length === 4));
+  assert.doesNotMatch(text, /isCorrect/);
 
   assert.doesNotMatch(text, LEAK);
   assert.deepEqual(Object.keys(r).sort(), ['attemptId', 'attemptNumber', 'correctCount', 'domainId', 'domainName', 'expiresAt', 'levelId', 'levelName', 'levelNumber', 'passPercentage', 'passed', 'percentage', 'questions', 'score', 'startedAt', 'status', 'submittedAt', 'totalQuestions']);
@@ -351,7 +353,8 @@ test('result detail: expired attempts (finalized on demand) and passed answers',
   assert.equal((await Attempt.findById(id)).status, 'in-progress');
   const r = (await (await get(c, `/api/assessments/history/${id}`)).json()).data.result;
   assert.deepEqual([r.status, r.correctCount, r.passed], ['expired', 3, true]);
-  assert.equal(r.questions.filter((x) => x.isCorrect).length, 3);
+  assert.equal(r.questions.filter((x) => x.answered).length, 4); // own answers kept (3 right + 1 wrong); correctness never shown
+  assert.ok(r.questions.every((x) => !('isCorrect' in x)));
   assert.equal((await Attempt.findById(id)).status, 'expired');
   assert.equal((await Progress.findOne({ user: c.id, domain: A._id })).completedLevels.length, 1);
 });

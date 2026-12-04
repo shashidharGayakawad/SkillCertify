@@ -113,7 +113,7 @@ before(async () => {
   await addQuestions(B, BL1, 6);
 });
 
-beforeEach(() => setConfigOverrideForTests({ questionCount: QCOUNT }));
+beforeEach(() => setConfigOverrideForTests({ cooldownMinutes: 0, minBankSize: 0, difficultyMix: null, questionCount: QCOUNT }));
 
 after(async () => {
   mock.restoreAll();

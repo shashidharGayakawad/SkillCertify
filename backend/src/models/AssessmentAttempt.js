@@ -114,6 +114,9 @@ attemptSchema.index({ user: 1, domain: 1, level: 1, attemptNumber: 1 }, { unique
 attemptSchema.index({ user: 1, domain: 1, level: 1 }, { unique: true, partialFilterExpression: { status: 'in-progress' }, name: 'one_active_attempt_per_level' });
 attemptSchema.index({ user: 1, status: 1 });
 attemptSchema.index({ status: 1, expiresAt: 1 }); // finding overdue in-progress attempts
+// Domain-score rebuilds: candidates with a passing attempt in one domain. Partial (passing attempts only), so queries
+// must include `passed: true` to use it.
+attemptSchema.index({ domain: 1, user: 1 }, { partialFilterExpression: { passed: true }, name: 'passing_attempts_by_domain' });
 
 module.exports = mongoose.model('AssessmentAttempt', attemptSchema);
 module.exports.STATUSES = STATUSES;

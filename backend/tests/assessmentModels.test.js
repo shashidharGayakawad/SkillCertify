@@ -49,9 +49,11 @@ after(async () => {
 // ---------- configuration ----------
 test('assessment config has the agreed defaults and is immutable', () => {
   assert.deepEqual({ ...config }, {
-    passPercentage: 70, questionCount: 20, durationMinutes: 30, maxAttempts: null, cooldownMinutes: 0,
+    passPercentage: 70, questionCount: 20, durationMinutes: 30, maxAttempts: null, cooldownMinutes: 60,
+    minBankSize: 60, difficultyMix: { easy: 0.3, medium: 0.5, hard: 0.2 },
     negativeMarking: false, randomizeQuestions: true, randomizeOptions: true,
   });
+  assert.ok(Object.isFrozen(config.difficultyMix));
   assert.ok(Object.isFrozen(config));
   assert.deepEqual(snapshotOf(), {
     passPercentage: 70, questionCount: 20, durationMinutes: 30, negativeMarking: false, randomizeQuestions: true, randomizeOptions: true,

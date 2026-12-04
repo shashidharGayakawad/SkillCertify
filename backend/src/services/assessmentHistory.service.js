@@ -3,7 +3,6 @@ const Domain = require('../models/Domain');
 const Level = require('../models/Level');
 const AppError = require('../utils/AppError');
 const { assertObjectId, parsePagination, assertAllowedQuery } = require('../utils/catalogValidators');
-const { questionOutcomes } = require('./scoring.service');
 const { finalizeAttempt, finalizeOverdueAttempts } = require('./assessment.service');
 
 const FINALIZED = ['submitted', 'expired'];
@@ -66,21 +65,21 @@ async function listHistory(userId, query) {
   };
 }
 
-// Finalized result with per-question detail. Totals come from the STORED result (never rescored); per-question
-// correctness is derived from the stored snapshot. The answer key itself is read but never returned.
+// Finalized result for review. Totals come from the STORED result (never rescored). Per question only what the
+// candidate saw and chose is returned (text, displayed options, own selection) - never whether it was correct
+// (Stage 8H: per-question correctness would let retakes reconstruct the answer key). The key is not even loaded.
 async function getHistoryDetail(userId, attemptId) {
   assertObjectId(attemptId, 'attempt id');
-  let attempt = await AssessmentAttempt.findOne({ _id: attemptId, user: userId }).select('+questions.correctOptionIndex');
+  let attempt = await AssessmentAttempt.findOne({ _id: attemptId, user: userId });
   if (!attempt) throw new AppError('Assessment not found', 404);
 
   if (attempt.status === 'in-progress') {
     const finalized = await finalizeAttempt(attempt._id, 'expire'); // finalizes only if the deadline has passed
     if (finalized.status === 'in-progress') throw new AppError('This assessment is still in progress', 409);
-    // The atomic finalize returns the document without the (select:false) key; re-read it for per-question outcomes.
-    attempt = await AssessmentAttempt.findById(attempt._id).select('+questions.correctOptionIndex');
+    attempt = finalized;
   }
 
-  const outcomes = new Map(questionOutcomes(attempt).map((o) => [o.questionId, o]));
+  const selected = new Map((attempt.answers || []).map((a) => [String(a.questionId), a.selectedOptionIndex]));
   const names = (await namesFor([attempt]))(attempt);
   return {
     attemptId: String(attempt._id),
@@ -101,14 +100,14 @@ async function getHistoryDetail(userId, attemptId) {
     passed: attempt.passed,
     passPercentage: attempt.configSnapshot.passPercentage,
     questions: attempt.questions.map((q) => {
-      const o = outcomes.get(String(q.questionId));
+      const choice = selected.get(String(q.questionId));
+      const answered = Number.isInteger(choice);
       return {
         questionId: String(q.questionId),
         questionText: q.questionText,
         options: q.options.map((x) => String(x)),
-        selectedOptionIndex: o.selectedOptionIndex,
-        answered: o.answered,
-        isCorrect: o.isCorrect,
+        selectedOptionIndex: answered ? choice : null,
+        answered,
       };
     }),
   };

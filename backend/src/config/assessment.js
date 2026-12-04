@@ -5,7 +5,12 @@ const assessmentConfig = Object.freeze({
   questionCount: 20,
   durationMinutes: 30,
   maxAttempts: null, // null = unlimited
-  cooldownMinutes: 0,
+  // Stage 8H (answer-integrity protection):
+  cooldownMinutes: 60, // per candidate and level, after ANY finalized attempt (passed or failed, submitted or expired)
+  minBankSize: 60, // active questions a level needs before it can be assessed (aim for 100+)
+  // Share of each attempt per difficulty; also the share of minBankSize each difficulty must hold (60 -> 18/30/12).
+  // null = no stratification (uniform selection; used by tests and older behaviour).
+  difficultyMix: Object.freeze({ easy: 0.3, medium: 0.5, hard: 0.2 }),
   negativeMarking: false,
   randomizeQuestions: true,
   randomizeOptions: true,
