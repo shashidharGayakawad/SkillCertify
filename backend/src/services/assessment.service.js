@@ -27,7 +27,8 @@ function setConfigOverrideForTests(partial) {
 }
 
 // TEST-ONLY: deterministic interleaving for the start-race tests. fn(point, context) is awaited at
-// 'decided' (after reading the latest attempt) and 'before-insert' (questions chosen, about to insert).
+// 'decided' (after reading the latest attempt), 'selected' (questions picked, NOT yet reserved) and
+// 'before-insert' (questions reserved and snapshotted, about to insert).
 let startHook = null;
 function setStartHookForTests(fn) {
   if (process.env.NODE_ENV !== 'test') throw new Error('setStartHookForTests is only available in tests');
@@ -39,6 +40,7 @@ const runStartHook = async (point, context) => {
 
 const NOT_READY_MESSAGE = 'This level is not ready for assessment yet. Please check back later.';
 const MAX_CREATE_RETRIES = 5;
+const MAX_SELECT_RETRIES = 3;
 const FINALIZED = ['submitted', 'expired'];
 
 // ---- validation ----
@@ -85,12 +87,14 @@ function buildQuestionSnapshot(question, cfg = getConfig()) {
 // Stratified by difficulty and unseen-first for this candidate (rules in questionSelection.js). A level whose bank is
 // too small, overall or for any difficulty, is "not ready" (409): an assessment is never silently shortened or
 // rebalanced. Only question ids/times of the candidate's earlier attempts are read (never their answers or keys).
+//
+// Reservation (Phase 9): the picked questions are LOCKED (contentLockedAt, one atomic conditional update per question)
+// and then RE-READ; snapshots are built only from that fresh read. Admin content edits only succeed while
+// contentLockedAt is null, so an edit that won before the lock is what we snapshot, and after the lock no edit can
+// land. A question retired, re-graded or moved before the re-read makes selection start over (bounded). After a
+// successful re-read the snapshot is final: later admin metadata changes only affect future attempts. Locks are
+// never released (a failed start may leave questions locked: conservative, content then needs retire + recreate).
 async function selectQuestions(userId, domain, level, cfg) {
-  const pool = await Question.find({ domain: domain._id, level: level._id, isActive: true, options: { $size: 4 } })
-    .select('+correctAnswer')
-    .sort({ createdAt: 1, _id: 1 })
-    .lean();
-  if (!isBankReady(pool, cfg)) throw new AppError(NOT_READY_MESSAGE, 409);
   const earlier = await AssessmentAttempt.find({ user: userId, domain: domain._id, level: level._id }).select('startedAt questions.questionId').lean();
   const lastSeen = new Map();
   for (const a of earlier) {
@@ -100,7 +104,28 @@ async function selectQuestions(userId, domain, level, cfg) {
       if (!lastSeen.has(id) || lastSeen.get(id) < t) lastSeen.set(id, t);
     }
   }
-  return pickQuestions(pool, cfg, lastSeen).map((q) => buildQuestionSnapshot(q, cfg));
+
+  for (let tries = 0; tries < MAX_SELECT_RETRIES; tries++) {
+    const pool = await Question.find({ domain: domain._id, level: level._id, isActive: true, options: { $size: 4 } })
+      .select('+correctAnswer')
+      .sort({ createdAt: 1, _id: 1 })
+      .lean();
+    if (!isBankReady(pool, cfg)) throw new AppError(NOT_READY_MESSAGE, 409);
+    const chosen = pickQuestions(pool, cfg, lastSeen);
+    await runStartHook('selected', { questionIds: chosen.map((q) => String(q._id)) });
+
+    const ids = chosen.map((q) => q._id);
+    await Question.updateMany({ _id: { $in: ids }, contentLockedAt: null }, { $set: { contentLockedAt: new Date() } });
+    const fresh = new Map((await Question.find({ _id: { $in: ids } }).select('+correctAnswer').lean()).map((q) => [String(q._id), q]));
+    const intact = chosen.every((q) => {
+      const f = fresh.get(String(q._id));
+      return f && f.isActive === true && String(f.level) === String(level._id) && String(f.domain) === String(domain._id) &&
+        (f.difficulty ?? 'medium') === (q.difficulty ?? 'medium') && Array.isArray(f.options) && f.options.length === 4;
+    });
+    if (intact) return chosen.map((q) => buildQuestionSnapshot(fresh.get(String(q._id)), cfg)); // fresh content only
+    // Something changed between picking and reserving: pick again from the current bank.
+  }
+  throw new AppError('Could not start the assessment. Please try again.', 409);
 }
 
 // Throws 429 if the candidate's latest finalized attempt at this level is still inside the retake cooldown.

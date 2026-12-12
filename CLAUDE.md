@@ -9,7 +9,7 @@ give complete working code, state exact file paths.
 - Build in **phases**; implement only the requested phase. Inspect existing code before changing anything.
 - Do not rewrite unrelated code, delete files/tests/history, or weaken tests. Fix root causes.
 - Don't change business rules without discussing. Don't add dependencies without explaining why.
-- **Never commit to Git** unless explicitly asked (the user makes commits; latest: `6383efa`). Never discard,
+- **Never commit to Git** unless explicitly asked (the user makes commits; latest: `c6361c1`). Never discard,
   reset or overwrite changes you didn't make (e.g. the user's README.md edit).
 - After each phase: run the new tests alone, then the **full suite twice**, and report exact counts.
   Never claim tests passed unless run. Wait for background runs to finish before reporting.
@@ -21,10 +21,11 @@ Node 22, Express 5, MongoDB 8 (**standalone — no transactions**), Mongoose 9, 
 Tests: **Node built-in runner** (`node:test`), NOT Jest. Frontend not started (`frontend/` empty).
 ```
 backend/src/{config,models,routes,controllers,services,middleware,utils,seeds}
-backend/tests/*.test.js     backend/scripts/{seed,createAdmin,rebuildDomainScores}.js
+backend/tests/*.test.js     backend/scripts/{seed,createAdmin,rebuildDomainScores,importQuestions}.js
 ```
 Commands (in `backend/`): `npm run dev`, `npm test`, `npm run seed` (idempotent, non-destructive),
-`npm run create-admin -- "Name" email Password123`, `npm run rebuild-domain-scores` (Phase 8). Tests use DB `skillcertify_test` (dropped after);
+`npm run create-admin -- "Name" email Password123`, `npm run rebuild-domain-scores` (Phase 8),
+`npm run import-questions -- <file.json> [--dry-run]` (Phase 9). Tests use DB `skillcertify_test` (dropped after);
 they are slow (bcrypt) — run full suite in background. `.env`: PORT, NODE_ENV, MONGO_URI, CLIENT_URL,
 JWT_SECRET, JWT_EXPIRES_IN (git-ignored).
 
@@ -38,9 +39,10 @@ JWT_SECRET, JWT_EXPIRES_IN (git-ignored).
   `explanation`, attempt `questions.correctOptionIndex`, certificate `verificationToken`) are `select:false`.
 - Test-only config override: `setConfigOverrideForTests` in assessment.service (throws unless NODE_ENV=test);
   likewise the `config`/`onInputsLoaded` options of domainScore.service and `setStartHookForTests(fn)` in
-  assessment.service (8H: awaited at start points `decided`/`before-insert` so race tests can interleave requests
-  deterministically). Cross-service calls that tests must mock
-  go through the module object (e.g. `domainScores.updateDomainScoreSafely`).
+  assessment.service (8H/9: awaited at start points `decided`, `selected` (picked, not yet reserved) and
+  `before-insert` (reserved + snapshotted) so race tests can interleave requests deterministically), and
+  `setQuestionBankHookForTests(fn)` in questionBank.service (Phase 9: bulk import `before-insert`).
+  Cross-service calls that tests must mock go through the module object (e.g. `domainScores.updateDomainScoreSafely`).
 
 ## Business rules (do not change without discussion)
 **Strict sequential progression** (per domain, independent across domains). One shared pure rule,
@@ -78,12 +80,18 @@ Each attempt stores a `configSnapshot` (unchanged keys: pass mark, count, durati
 - A level is assessable only with ≥60 active questions incl. ≥18 easy, ≥30 medium, ≥12 hard (never below the
   per-attempt quota); else 409 "not ready" (no backfilling between difficulties). Attempts are 6/10/4.
 
-## Completed phases (336/336 tests passing, two consecutive full runs, 0 failures/skips/cancellations — after 8H)
+**Question content locking (Phase 9).** A question's content (text, options, correct answer) is locked the first time
+an assessment reserves it (`Question.contentLockedAt`, never cleared); afterwards content edits are 409 — retire it
+(`isActive:false`) and create a corrected one. Explanation, difficulty and isActive are always editable. Questions are
+never deleted. One question id therefore always means one question content in history.
+
+## Completed phases (359/359 tests passing, two consecutive full runs, 0 failures/skips/cancellations — after Phase 9)
 1. Backend foundation, health check `GET /api/health`.
 2. Auth/RBAC: `/api/auth/register|login|logout|me`; admins only via create-admin script; `/api/admin/ping`.
 3. Candidate profile (lazy-created): `GET/PUT /api/profile`.
 4. Domain/Level/Question models + seed (Verilog, DBMS, OOPS × 3 levels × 3 questions) + admin
-   create/list: `/api/admin/domains`, `/domains/:id/levels`, `/levels/:id/questions`, `/questions` (no update/delete yet).
+   create/list: `/api/admin/domains`, `/domains/:id/levels`, `/levels/:id/questions`, `/questions` (question
+   edit/retire/bulk/readiness added in Phase 9; still no update/delete for domains and levels).
 5. Catalog `GET /api/domains[/:id[/levels]]`; enrollment `POST/GET /api/candidate/domains`, `DELETE /:domainId`.
 6A. `CandidateDomainProgress`, `AssessmentAttempt` (partial unique: one in-progress per user+level; `answersRevision`).
 6B. `POST /api/assessments/start` (eligibility, resume, randomized snapshots, server timer; 409 if bank < questionCount).
@@ -116,6 +124,9 @@ Each attempt stores a `configSnapshot` (unchanged keys: pass mark, count, durati
     in 429 `data` and progress API), bank minimums + difficulty-stratified unseen-first selection
     (`src/services/questionSelection.js`), race-safe start loop. Tests: `questionSelection.test.js` (7),
     `assessmentIntegrity.test.js` (17, incl. race tests R1–R5). Full suite 336/336 twice.
+9.  Question bank administration (admin-only): edit/retire questions with content locking, bulk import (≤200 per
+    batch, dry run, idempotent), readiness reports, JSON CLI importer. `questionBank.service.js`,
+    `scripts/importQuestions.js`. Tests: `questionBank.test.js` (23). Full suite 359/359 twice.
 
 ## Phase 8 — Domain scoring ("Ranking") — Specification v3, IMPLEMENTED (8P, 8A–8E and 8H complete)
 
@@ -254,11 +265,49 @@ Ranking maths, score storage, best-score selection, certificates, progression an
   larger banks only raise the cost. Future mitigations: 100+ question banks, periodic bank rotation, monitoring of
   unusual attempt counts, per-account attempt caps, email verification and rate limiting (before recruitment).
 
+## Phase 9 — Question bank administration (COMPLETE)
+Scoring, ranking, certificates, progression, cooldown, question selection rules and existing attempts unchanged.
+- **Routes** (`routes/adminCatalog.routes.js`, behind `authenticate` + `authorize('admin')`):
+  `PATCH /api/admin/questions/:questionId` → `{question, readiness}`; `POST /api/admin/levels/:levelId/questions/bulk`;
+  `GET /api/admin/levels/:levelId/readiness`; `GET /api/admin/readiness` (all levels, one aggregation);
+  `GET /api/admin/questions?isActive=true|false` (new filter). Admin question view includes `correctAnswer`,
+  `explanation`, `contentLockedAt` — admin-only; candidate APIs never return bank questions.
+- **Edit validation** (`validateQuestionUpdate`): same rules as create; partial; ≥1 field; `domain`/`level` never
+  changeable (move = retire + create); changing `options` requires `correctAnswer`; duplicate text → 409.
+- **Reservation boundary (atomic, no transactions).** `selectQuestions` picks questions, then
+  `updateMany({_id:{$in}, contentLockedAt:null}, {$set:{contentLockedAt}})`, then RE-READS them and checks each is still
+  active, same level/domain, same difficulty, 4 options; snapshots are built ONLY from the re-read documents; any change
+  → re-select (≤3 tries, then 409 "try again"). Admin content edits are `findOneAndUpdate({_id, contentLockedAt:null})`:
+  an edit that commits first is what the attempt snapshots; once the lock commits, edits are 409. Metadata changes
+  after reservation affect only future attempts and readiness. Locks are never released (a start that fails after
+  locking leaves them locked — conservative). Pre-Phase-9 attempts never set locks: a content edit on an unlocked
+  question first checks `AssessmentAttempt.exists({'questions.questionId'})` (no index; admin-only) and, if used,
+  locks it and returns 409.
+- **Bulk import** (`bulkCreateQuestions`, per batch ≤200): validation is all-or-nothing — any invalid item, in-batch
+  duplicate text, or same text as an existing question with different content → 400 `data.errors [{index, messages}]`
+  and nothing written. Identical existing questions → `skipped: already-exists` (idempotent reruns). Write: pre-assigned
+  `_id`s + `insertMany({ordered:false, throwOnValidationError:true})`; after any error, reconcile against the DB by
+  those ids: if every write error is a duplicate key on `{level, questionText}` and every item is accounted for →
+  201 with `inserted [{index,id}]` + `skipped [{index, reason:'concurrent-duplicate', existingId}]`; otherwise → 500
+  (never reported as success; inserted ids logged; rerun is safe). The unique `{level, questionText}` index guarantees
+  at most one copy. `dryRun` returns `wouldInsert` + projected readiness without writing.
+- **Readiness** (`levelReadiness`, `readinessOverview`): `{ready, required, active, shortfall, inactive,
+  perAttemptQuota}` from 8H's `bankRequirements`/`isBankReady` at PRODUCTION settings (60 / 18 / 30 / 12); pool = active
+  questions with 4 options (same as selection).
+- **CLI** `npm run import-questions -- <file.json> [--dry-run]`, file `{domain:<slug>, level:<n>, questions:[…]}`:
+  rejects duplicate texts across the whole file first, then batches of 200 through the same service. Each batch is
+  all-or-nothing; if a later batch fails, EARLIER batches stay imported; rerunning is safe. Exit 0 ready, 2 imported
+  but level not ready, 1 errors. Always disconnects. No new dependency (JSON only, no CSV/upload).
+- **Not included:** audit fields / edit history, domain/level edit or deactivate APIs, CSV upload.
+
 ## Known limitations / backlog
 No rate limiting; no email verification/password reset; logout stateless; no admin update/delete for
 catalog; no profile visibility settings; candidate can't yet obtain own verification link (needed for
 PDF phase); seed banks are tiny (3 q/level) so every seeded level reports 409 "not ready" under production settings
-(needs ≥540 questions; see Phase 8H). Residual answer-inference risk from aggregate scores (see Phase 8H).
+(needs ≥540 questions; see Phase 8H) — load content with `npm run import-questions` (Phase 9). Residual answer-inference risk from aggregate scores (see Phase 8H).
+Phase 9 limits: content locks are never released (failed starts may lock questions); legacy-usage check scans attempts
+(no index); exact-text duplicate matching only; no audit trail; `GET /api/admin/questions` does not reject unknown
+query params (pre-existing).
 Phase 8 limits: missed score refreshes need a full rebuild or the
 candidate's own `/me` read; no scheduled rebuilds; `/api/rankings/me` is unpaginated (bounded by the candidate's
 own domains); 5xx responses include `stack` outside production (existing error handler).

@@ -37,6 +37,10 @@ const questionSchema = new mongoose.Schema(
     difficulty: { type: String, enum: DIFFICULTIES, default: 'medium' },
     source: { type: String, enum: ['manual', 'ai'], default: 'manual' }, // room for AI-generated questions later
     isActive: { type: Boolean, default: true },
+    // Phase 9: set (atomically) the first time an assessment reserves this question. From then on its CONTENT
+    // (questionText, options, correctAnswer) can never change, so one question id always means one question in
+    // history; explanation, difficulty and isActive stay editable. Never cleared. null = never reserved.
+    contentLockedAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

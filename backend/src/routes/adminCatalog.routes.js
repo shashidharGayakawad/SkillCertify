@@ -7,4 +7,10 @@ router.route('/domains/:domainId/levels').post(ctrl.createLevel).get(ctrl.listLe
 router.post('/levels/:levelId/questions', ctrl.createQuestion);
 router.get('/questions', ctrl.listQuestions);
 
+// Phase 9: question bank administration. Questions are never deleted: retire with PATCH { isActive: false }.
+router.patch('/questions/:questionId', ctrl.updateQuestion);
+router.post('/levels/:levelId/questions/bulk', ctrl.bulkCreateQuestions);
+router.get('/levels/:levelId/readiness', ctrl.levelReadiness);
+router.get('/readiness', ctrl.readinessOverview);
+
 module.exports = router;

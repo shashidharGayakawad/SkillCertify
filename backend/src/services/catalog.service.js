@@ -18,6 +18,7 @@ const adminQuestionDto = (q) => ({
   difficulty: q.difficulty,
   source: q.source,
   isActive: q.isActive,
+  contentLockedAt: q.contentLockedAt ?? null, // set once an assessment reserved it: content can no longer change
   createdAt: q.createdAt,
 });
 
@@ -74,6 +75,10 @@ async function listQuestions(query) {
     if (!Question.DIFFICULTIES.includes(query.difficulty)) throw new AppError('Invalid difficulty', 400);
     filter.difficulty = query.difficulty;
   }
+  if (query.isActive !== undefined) {
+    if (!['true', 'false'].includes(query.isActive)) throw new AppError('isActive must be true or false', 400);
+    filter.isActive = query.isActive === 'true';
+  }
   const [items, total] = await Promise.all([
     Question.find(filter).select('+correctAnswer +explanation').sort({ createdAt: 1, _id: 1 }).skip((page - 1) * limit).limit(limit),
     Question.countDocuments(filter),
@@ -81,4 +86,4 @@ async function listQuestions(query) {
   return { items: items.map(adminQuestionDto), page, limit, total, totalPages: Math.ceil(total / limit) };
 }
 
-module.exports = { createDomain, listDomains, createLevel, listLevels, createQuestion, listQuestions };
+module.exports = { createDomain, listDomains, createLevel, listLevels, createQuestion, listQuestions, adminQuestionDto };
